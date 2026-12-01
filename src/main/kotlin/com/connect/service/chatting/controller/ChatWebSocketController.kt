@@ -7,6 +7,7 @@ import com.connect.service.chatting.dto.ChatMessageDto
 import com.connect.service.chatting.enums.MessageType
 import com.connect.service.chatting.enums.RoomType
 import com.connect.service.chatting.service.ChatMessageService
+import com.connect.service.chatting.service.ChatNotifyService
 import com.connect.service.chatting.service.ChatRoomService
 import com.connect.service.chatting.repository.RoomMembershipRepository
 import com.connect.service.user.service.CustomUserDetailsService
@@ -27,6 +28,7 @@ class ChatWebSocketController (
     private val userService: CustomUserDetailsService,
     private val roomMembershipRepository: RoomMembershipRepository,
     private val boardChatService: BoardChatService,
+    private val chatNotifyService: ChatNotifyService,
 ) {
     /**
      * 방장은 방을 나갈 수 없다.
@@ -57,6 +59,8 @@ class ChatWebSocketController (
         val roomId = chatMessageDto.roomId
         val sender = chatMessageDto.sender
         val content = chatMessageDto.content
+        // 실시간 위치는 REST(LiveLocationController)로만 만든다
+        if (chatMessageDto.type == MessageType.LIVE_LOCATION) return
         // 위치 메시지는 좌표 JSON 이어야 한다 (잘못된 값이 저장되면 모든 참여자 화면에서 깨진다)
         if (chatMessageDto.type == MessageType.LOCATION && !isValidLocation(content)) {
             println("잘못된 위치 메시지 거절 - 방: $roomId, 발신자: $sender, 내용: $content")
@@ -92,35 +96,7 @@ class ChatWebSocketController (
             insertDts = savedDto.insertDts,
         ))
         messagingTemplate.convertAndSend("/topic/chat/$roomId", outgoing)
-        notifyMembers(outgoing)
-    }
-
-    /**
-     * 방의 다른 멤버들에게 '새 메시지' 알림을 보낸다 (/topic/notify/{userId}).
-     * 앱은 채팅방 밖에 있어도 이걸 받아 브라우저 알림을 띄운다.
-     */
-    private fun notifyMembers(message: ChatMessageDto) {
-        if (message.type != MessageType.CHAT && message.type != MessageType.LOCATION) return
-        try {
-            val room = chatRoomService.getRoom(message.roomId) ?: return
-            val members = roomMembershipRepository.findByIdRoomId(message.roomId).map { it.id.userId }
-            val payload = mapOf(
-                "roomId" to message.roomId,
-                "roomName" to room.roomName,
-                "roomType" to room.roomType,
-                "memberCount" to members.size,
-                "messageId" to message.id,
-                "sender" to message.sender,
-                "senderName" to (message.senderName ?: message.sender),
-                // 위치 메시지의 content 는 좌표 JSON 이라 알림에는 읽을 수 있는 문구를 싣는다
-                "content" to if (message.type == MessageType.LOCATION) "📍 위치를 공유했습니다." else message.content,
-            )
-            members.filter { it != message.sender }.forEach { userId ->
-                messagingTemplate.convertAndSend("/topic/notify/$userId", payload)
-            }
-        } catch (e: Exception) {
-            println("새 메시지 알림 전송 실패 - 방: ${message.roomId}, ${e.message}")
-        }
+        chatNotifyService.notifyMembers(outgoing)
     }
 
     @MessageMapping("/chat.addUser")
