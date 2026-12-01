@@ -10,6 +10,7 @@ import com.connect.service.chatting.service.ChatMessageService
 import com.connect.service.chatting.service.ChatRoomService
 import com.connect.service.chatting.repository.RoomMembershipRepository
 import com.connect.service.user.service.CustomUserDetailsService
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.springframework.messaging.handler.annotation.MessageMapping
 import org.springframework.messaging.handler.annotation.Payload
 import org.springframework.messaging.simp.SimpMessageHeaderAccessor
@@ -36,11 +37,31 @@ class ChatWebSocketController (
         chatRoomService.isRoomLeader(roomId, userId) &&
             (boardChatService.isActiveBoardRoom(roomId) || roomMembershipRepository.countByIdRoomId(roomId) > 1)
 
+    private val locationReader = ObjectMapper()
+
+    /** 위치 메시지 content 가 {"lat":숫자,"lng":숫자} 이고 좌표 범위 안인지 확인한다. (content 컬럼은 255자) */
+    private fun isValidLocation(content: String?): Boolean {
+        if (content.isNullOrBlank() || content.length > 255) return false
+        return try {
+            val node = locationReader.readTree(content)
+            val lat = node.get("lat")?.takeIf { it.isNumber }?.asDouble() ?: return false
+            val lng = node.get("lng")?.takeIf { it.isNumber }?.asDouble() ?: return false
+            lat in -90.0..90.0 && lng in -180.0..180.0
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     @MessageMapping("/chat.sendMessage")
     fun sendMessage(@Payload chatMessageDto: ChatMessageDto) {
         val roomId = chatMessageDto.roomId
         val sender = chatMessageDto.sender
         val content = chatMessageDto.content
+        // 위치 메시지는 좌표 JSON 이어야 한다 (잘못된 값이 저장되면 모든 참여자 화면에서 깨진다)
+        if (chatMessageDto.type == MessageType.LOCATION && !isValidLocation(content)) {
+            println("잘못된 위치 메시지 거절 - 방: $roomId, 발신자: $sender, 내용: $content")
+            return
+        }
 
         // 방이 존재하는지 확인 (선택 사항)
         if (!chatRoomService.doesRoomExist(roomId)) {
@@ -79,7 +100,7 @@ class ChatWebSocketController (
      * 앱은 채팅방 밖에 있어도 이걸 받아 브라우저 알림을 띄운다.
      */
     private fun notifyMembers(message: ChatMessageDto) {
-        if (message.type != MessageType.CHAT) return
+        if (message.type != MessageType.CHAT && message.type != MessageType.LOCATION) return
         try {
             val room = chatRoomService.getRoom(message.roomId) ?: return
             val members = roomMembershipRepository.findByIdRoomId(message.roomId).map { it.id.userId }
@@ -91,7 +112,8 @@ class ChatWebSocketController (
                 "messageId" to message.id,
                 "sender" to message.sender,
                 "senderName" to (message.senderName ?: message.sender),
-                "content" to message.content,
+                // 위치 메시지의 content 는 좌표 JSON 이라 알림에는 읽을 수 있는 문구를 싣는다
+                "content" to if (message.type == MessageType.LOCATION) "📍 위치를 공유했습니다." else message.content,
             )
             members.filter { it != message.sender }.forEach { userId ->
                 messagingTemplate.convertAndSend("/topic/notify/$userId", payload)
